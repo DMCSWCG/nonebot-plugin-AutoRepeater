@@ -16,7 +16,8 @@ from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 
 from .config import Config
-from .data_source import RECALL_WINDOW, Repeater, matches, signature
+from .data_source import RECALL_WINDOW, Decision, Repeater, classify, signature
+from .images import InvalidImage
 
 __plugin_meta__ = PluginMetadata(
     name="AutoRepeater（群聊复读机）",
@@ -77,15 +78,30 @@ async def configure_group(
         try:
             await repeater.configure(group_id, option, value == "开启")
         except OSError as exc:
-            logger.warning(f"复读配置保存失败（群 {group_id}）：{exc}")
+            logger.warning(f"复读配置保存失败（{type(exc).__name__}）")
             await configure.finish("设置失败，请检查配置文件目录。")
     await configure.finish(f"设置成功！{title}已{value}。")
+
+
+def image_trace(reason: str):
+    if repeater.diagnostics:
+        logger.info(f"图片复读 · {reason}")
 
 
 @repeat.handle()
 async def repeat_message(bot: Bot, event: GroupMessageEvent):
     group_id = event.group_id
-    if event.user_id == event.self_id or not repeater.settings.get(group_id).enabled:
+    if event.user_id == event.self_id:
+        return
+    message = event.get_message()
+    has_image = any(seg.type == "image" for seg in message)
+
+    def trace(reason: str):
+        if has_image:
+            image_trace(reason)
+
+    if not repeater.settings.get(group_id).enabled:
+        trace("本群复读关闭")
         return
 
     # 同一群按接收顺序处理，避免图片下载耗时不同打乱连续消息。
@@ -95,29 +111,51 @@ async def repeat_message(bot: Bot, event: GroupMessageEvent):
         if not settings.enabled:
             return
         group.expire()
+        generation = group.generation
         previous, group.previous = group.previous, None
         try:
-            result = await signature(bot, event.get_message(), settings.images)
-        except (AdapterException, httpx.HTTPError, ValueError) as exc:
-            logger.warning(
-                f"跳过无法读取的复读图片（群 {group_id}）：{type(exc).__name__}"
-            )
+            result = await signature(bot, message, settings.images)
+        except InvalidImage as exc:
+            trace(str(exc))
             return
-        if result is None or settings != repeater.settings.get(group_id):
+        except (
+            AdapterException,
+            httpx.HTTPError,
+            httpx.InvalidURL,
+            ValueError,
+            asyncio.TimeoutError,
+        ) as exc:
+            trace(f"图片下载失败（{type(exc).__name__}）")
+            return
+        if result is None:
+            trace("图片复读关闭" if not settings.images else "不支持的消息段")
             return
         key, reply = result
-        if key in group.cooldowns or any(
-            matches(old, key, 0.93) for old in group.cooldowns
+        cooldowns = tuple(group.cooldowns)
+        if has_image:
+            decision = await asyncio.to_thread(classify, previous, key, cooldowns)
+        else:
+            decision = classify(previous, key, cooldowns)
+        if generation != group.generation or settings != repeater.settings.get(
+            group_id
         ):
+            trace("复读设置已变更")
             return
-        if not matches(previous, key):
-            group.previous = key
+        if decision is not Decision.REPEAT:
+            if decision is not Decision.COOLDOWN:
+                group.previous = key
+            trace(decision.value)
             return
         try:
             sent = await repeat.send(reply)
-        except AdapterException as exc:
-            logger.warning(f"复读失败（群 {group_id}）：{type(exc).__name__}")
+        except (AdapterException, asyncio.TimeoutError) as exc:
+            trace("发送失败")
+            logger.warning(f"复读失败（{type(exc).__name__}）")
             return
+        if sent is None:
+            trace("发送未获确认")
+            return
+        trace("发送成功")
         now = monotonic()
         if repeater.interval:
             group.cooldowns[key] = now + repeater.interval
@@ -137,6 +175,4 @@ async def follow_recall(bot: Bot, event: GroupRecallNoticeEvent):
             try:
                 await bot.delete_msg(message_id=item[0])
             except AdapterException as exc:
-                logger.warning(
-                    f"复读跟随撤回失败（群 {event.group_id}）：{type(exc).__name__}"
-                )
+                logger.warning(f"复读跟随撤回失败（{type(exc).__name__}）")

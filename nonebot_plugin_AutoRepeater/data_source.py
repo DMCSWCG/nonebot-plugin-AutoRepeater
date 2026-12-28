@@ -1,39 +1,69 @@
 import asyncio
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from hashlib import sha256
+from enum import Enum
+from io import BytesIO
 from time import monotonic
 
 import httpx
 from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
 
 from .config import Config, SettingsStore
+from .images import ImageKey, InvalidImage, fingerprint, similar
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 RECALL_WINDOW = 119
-Signature = tuple[tuple[str, str], ...]
+Signature = tuple[tuple[str, str | ImageKey], ...]
+
+
+class Decision(Enum):
+    WAIT = "等待下一条"
+    SEGMENTS = "消息段不匹配"
+    IMAGE = "画面不同"
+    CONTENT = "文字或表情不同"
+    COOLDOWN = "命中冷却"
+    REPEAT = "匹配"
+
+
+def compare(
+    first: Signature | None, second: Signature, threshold: float = 0.90
+) -> Decision:
+    if first is None:
+        return Decision.WAIT
+    if len(first) != len(second):
+        return Decision.SEGMENTS
+    for (kind, left), (other, right) in zip(first, second):
+        if kind != other:
+            return Decision.SEGMENTS
+        if left == right:
+            continue
+        if isinstance(left, ImageKey) and isinstance(right, ImageKey):
+            if not similar(left, right):
+                return Decision.IMAGE
+        elif (
+            kind != "text"
+            or SequenceMatcher(None, left, right).quick_ratio() < threshold
+        ):
+            return Decision.CONTENT
+    return Decision.REPEAT
 
 
 def matches(
     first: Signature | None, second: Signature, threshold: float = 0.90
 ) -> bool:
-    """保留文字相似度判断，图片与 QQ 表情必须逐段相同。"""
-    if first is None or len(first) != len(second):
-        return False
-    for (kind, left), (other, right) in zip(first, second):
-        if kind != other:
-            return False
-        if left != right and (
-            kind != "text"
-            or SequenceMatcher(None, left, right).quick_ratio() < threshold
-        ):
-            return False
-    return True
+    return compare(first, second, threshold) is Decision.REPEAT
 
 
-async def hash_image(url: str) -> str:
-    digest = sha256()
-    size = 0
+def classify(
+    previous: Signature | None, key: Signature, cooldowns: tuple[Signature, ...]
+) -> Decision:
+    if key in cooldowns or any(matches(old, key, 0.93) for old in cooldowns):
+        return Decision.COOLDOWN
+    return compare(previous, key)
+
+
+async def hash_image(url: str) -> ImageKey:
+    data = BytesIO()
     async with (
         httpx.AsyncClient(timeout=10, follow_redirects=True) as client,
         client.stream("GET", url) as response,
@@ -42,15 +72,14 @@ async def hash_image(url: str) -> str:
         if response.headers.get("content-type", "").startswith(
             ("text/", "application/json")
         ):
-            raise ValueError("图片链接返回了非图片内容")
+            raise InvalidImage("图片链接返回了非图片内容")
         async for chunk in response.aiter_bytes():
-            size += len(chunk)
-            if size > MAX_IMAGE_BYTES:
-                raise ValueError("单张图片超过 20 MiB")
-            digest.update(chunk)
-    if not size:
-        raise ValueError("图片为空")
-    return digest.hexdigest()
+            if data.tell() + len(chunk) > MAX_IMAGE_BYTES:
+                raise InvalidImage("图片大小超限")
+            data.write(chunk)
+    if not data.tell():
+        raise InvalidImage("图片为空")
+    return await asyncio.to_thread(fingerprint, data)
 
 
 async def signature(
@@ -72,7 +101,7 @@ async def signature(
                 info = await bot.get_image(file=file)
                 url = info.get("url") if info else None
             if not url:
-                return None
+                raise InvalidImage("图片缺少 URL")
             parts.append(("image", await hash_image(url)))
             reply.append(MessageSegment.image(url))
         elif seg.type == "face":
@@ -92,6 +121,12 @@ class GroupState:
     cooldowns: dict[Signature, float] = field(default_factory=dict)
     recalls: dict[int, tuple[int, float]] = field(default_factory=dict)
 
+    generation: int = 0
+
+    def interrupt(self) -> None:
+        self.generation += 1
+        self.previous = None
+
     def expire(self) -> None:
         now = monotonic()
         self.cooldowns = {key: end for key, end in self.cooldowns.items() if end > now}
@@ -104,6 +139,7 @@ class Repeater:
     def __init__(self, config: Config):
         self.settings = SettingsStore(config)
         self.interval = config.repeat_interval
+        self.diagnostics = config.repeater_image_diagnostics
         self.groups: dict[tuple[str, int], GroupState] = {}
 
     def group(self, bot_id: str, group_id: int) -> GroupState:
@@ -116,7 +152,7 @@ class Repeater:
         await self.settings.set(group_id, option, enabled)
         for (_, gid), group in self.groups.items():
             if gid == group_id:
-                group.previous = None
+                group.interrupt()
                 if option == "enabled":
                     group.cooldowns.clear()
                 if option == "recall" and not enabled:

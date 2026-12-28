@@ -7,7 +7,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-orange" alt="license"></a>
   <a href="https://github.com/nonebot/nonebot2"><img src="https://img.shields.io/badge/NoneBot-2.5%20%7C%202.6-red" alt="NoneBot2"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.2.0-blueviolet" alt="version"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.2.1-blueviolet" alt="version"></a>
 </p>
 
 群里连续出现两条匹配的消息时，机器人自动 +1。支持文字、QQ 表情、图片、多图和图文混排。每个群可以单独设置复读、图片复读和跟随撤回，超级用户可以决定是否开放群管理权限。
@@ -34,9 +34,11 @@
 ## 复读规则
 
 - 消息段的种类、数量和顺序必须一致。文字保留原有的相似度判断，阈值为 90%。QQ 表情按表情 ID 比较。
-- 图片按下载内容逐张计算 **SHA-256**。相同文件换链接也能匹配，重新压缩或转码后可能无法匹配。下载内容仅用于计算摘要，不保存到磁盘。
-- 缺少图片 URL 时，插件尝试通过 OneBot 的 `get_image` 获取。图片下载失败、为空或单张超过 20 MiB 时跳过整条消息。
-- 同一群的相同或近似消息默认 300 秒内只复读一次。冷却期内文字相似度阈值为 93%，图片和 QQ 表情仍须完全匹配。
+- 图片优先按 **SHA-256** 精确匹配。静态图还会校正方向、将透明区域合成到白底，再比较 64 × 64 缩略图。QQ 换链接、重新压缩、轻微缩放或改变图片子类型后，仍可触发复读。回发使用第二条消息的图片。
+- 静态图的宽高比差异须在 2% 内。RGB 全图平均绝对误差上限为 3.5，每个 8 × 8 分块的上限为 21（通道值 0 至 255），减少同底图改字引起的误复读。很小的改动仍可能被忽略，过度缩放也可能漏匹配。多帧动图只按完整文件摘要匹配。
+- 每个图片段只下载一次，在工作线程解码。复读状态只在内存保留图片摘要和静态图特征，不保存原图或下载地址。
+- 缺少图片 URL 时，插件尝试通过 OneBot 的 `get_image` 获取。图片下载或解码失败、单张超过 20 MiB 或单帧超过 1600 万像素时，跳过整条消息并中断连续性。动图最多 500 帧，累计不超过 1.2 亿像素。
+- 同一群的相同或近似消息默认 300 秒内只复读一次。冷却期内文字相似度阈值为 93%，图片沿用上述比较规则，QQ 表情按 ID 匹配。
 - 开启跟随撤回后，触发复读的**第二条消息**在机器人复读后 119 秒内被撤回时，机器人尝试撤回自己的对应消息。需要 OneBot 实现支持群撤回通知及 `delete_msg`。重启后撤回记录和冷却记录会清空。
 
 ## 配置文件
@@ -49,7 +51,10 @@ REPEATER_CONFIG_PATH=./data/repeater_config/
 REPEATER_REPEAT_IMAGES=true
 REPEATER_FOLLOW_RECALL=true
 REPEATER_ALLOW_GROUP_ADMIN=true
+REPEATER_IMAGE_DIAGNOSTICS=false
 ```
+
+开启 `REPEATER_IMAGE_DIAGNOSTICS` 后，INFO 日志会记录图片复读的处理结果，包括开关、下载、解码、匹配、冷却和发送状态。诊断不记录群号、账号、消息内容或图片地址。
 
 `REPEAT_INTERVAL` 单位为秒，设为 `0` 可关闭冷却。要让所有尚未单独授权的群默认只允许超级用户配置，请设置 `REPEATER_ALLOW_GROUP_ADMIN=false` 并重启机器人。
 
@@ -63,7 +68,7 @@ REPEATER_ALLOW_GROUP_ADMIN=true
 
 以上为 Windows 下的插件加载和消息分发测试，使用模拟 OneBot API。仅支持 OneBot V11。
 
-- 插件依赖范围为 Python `>=3.10,<4`、NoneBot2 `>=2.5,<3`、`nonebot-adapter-onebot>=2.4.6,<3` 和 Pydantic `>=2,<3`。
+- 插件依赖范围为 Python `>=3.10,<4`、NoneBot2 `>=2.5,<3`、`nonebot-adapter-onebot>=2.4.6,<3`、Pydantic `>=2,<3` 和 Pillow `>=10.1`。
 - NoneBot2 2.6.0 要求 Python 3.11 或更高版本。Python 3.10 用户请使用 NoneBot2 2.5.x。
 - 配置由 NoneBot 读取，无需额外安装 `pydantic-settings`。
 

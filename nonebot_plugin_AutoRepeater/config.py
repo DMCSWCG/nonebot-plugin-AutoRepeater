@@ -11,6 +11,7 @@ class Config(BaseModel):
     repeater_allow_group_admin: bool = True
     repeater_repeat_images: bool = True
     repeater_follow_recall: bool = True
+    repeater_image_diagnostics: bool = False
 
 
 class GroupSettings(BaseModel):
