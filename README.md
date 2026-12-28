@@ -1,4 +1,14 @@
-# AutoRepeater（群聊复读机）
+<p align="center">
+  <a href="https://nonebot.dev/"><img src="https://tva1.sinaimg.cn/large/006APoFYly1fzdi7y0v9wg306o06ot8t.gif" alt="群聊复读机"></a>
+</p>
+
+<h1 align="center">AutoRepeater（群聊复读机）</h1>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-orange" alt="license"></a>
+  <a href="https://github.com/nonebot/nonebot2"><img src="https://img.shields.io/badge/NoneBot-2.5%20%7C%202.6-red" alt="NoneBot2"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.2.0-blueviolet" alt="version"></a>
+</p>
 
 群里连续出现两条匹配的消息时，机器人自动 +1。支持文字、QQ 表情、图片、多图和图文混排。每个群可以单独设置复读、图片复读和跟随撤回，超级用户可以决定是否开放群管理权限。
 
